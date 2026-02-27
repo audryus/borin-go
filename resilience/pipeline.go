@@ -1,33 +1,44 @@
 package resilience
 
-import "errors"
+import (
+	"errors"
+	"net/http"
+	"time"
+)
 
 var ErrLimited = errors.New("rate limited")
+var ErrTimeout = errors.New("request timeout")
 
-// Handler final executado pelo pipeline.
-type Handler interface {
-	Execute(*Request) error
+type Handler func(Request) (Response, error)
+type Middleware func(Handler) Handler
+
+// Request compartilhado pelo pipeline.
+// Evita allocs extras passando estado entre middlewares.
+type Request struct {
+	Req *http.Request
+
+	Timeout time.Duration
+	// timestamps absolutos (monotonic nanos)
+	RequestDeadline int64
+	TryDeadline     int64
+	HedgeDeadline   int64
+
+	Attempt int
 }
 
-// HandlerFunc permite uso de funções anônimas como Handler.
-type HandlerFunc func(*Request) error
-
-func (f HandlerFunc) Execute(r *Request) error {
-	return f(r)
+type Response struct {
+	Resp *http.Response
+	Err  error
 }
 
-// Pipeline encapsula um Handler genérico.
-type Pipeline[H Handler] struct {
-	handler H
-}
-
-// NewPipeline cria o pipeline com o tipo resolvido na compilação.
-func NewPipeline[H Handler](handler H) Pipeline[H] {
-	return Pipeline[H]{
-		handler: handler,
+func Chain(final Handler, m ...Middleware) Handler {
+	h := final
+	for i := len(m) - 1; i >= 0; i-- {
+		h = m[i](h)
 	}
+	return h
 }
 
-func (p Pipeline[H]) Execute(r *Request) error {
-	return p.handler.Execute(r)
+func nowNano() int64 {
+	return time.Now().UnixNano()
 }

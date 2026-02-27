@@ -14,7 +14,11 @@ func TestTxManagerCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to open database: %v", err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("Failed to close database: %v", err)
+		}
+	}()
 
 	_, err = db.Exec("CREATE TABLE test (name TEXT)")
 	if err != nil {
@@ -48,7 +52,11 @@ func TestTxManagerRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to open database: %v", err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("Failed to close database: %v", err)
+		}
+	}()
 
 	_, err = db.Exec("CREATE TABLE test (name TEXT)")
 	if err != nil {

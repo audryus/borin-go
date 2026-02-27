@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/audryus/borin-go/breaker"
 	"github.com/audryus/borin-go/limiter"
 	"github.com/audryus/borin-go/requester"
 	"github.com/audryus/borin-go/resilience"
@@ -23,28 +24,25 @@ func TestClient_PipelineExecution(t *testing.T) {
 	// Inicia base e adapters
 	l := limiter.New(limiter.WithInitialLimit(5), limiter.WithLimits(1, 10))
 
-	breaker := resilience.NewBreaker(
-		resilience.WithMinRequests(2),
-		resilience.WithTimeout(1*time.Second),
-		resilience.WithErrorThreshold(0.5),
+	breaker := breaker.NewBreaker(
+		breaker.WithMinRequests(2),
+		breaker.WithTimeout(1*time.Second),
+		breaker.WithErrorThreshold(0.5),
 	)
 
 	customHTTP := &http.Client{
 		Timeout: 5 * time.Second,
 	}
 
-	// Composição Estática e Genérica O(1)!
-	// Elimina slices dinâmicos, arrays, interface{} e calls indiretas!
-	lAdapter := resilience.NewLimiterAdapter(l)
+	// Composição Funcional via Chain
 	retryPolicy := retry.NewLinearBackoffPolicy(1)
 
-	pipe := resilience.NewPipeline(
-		resilience.NewLimiterMiddleware(lAdapter,
-			resilience.NewCircuitBreakerMiddleware(breaker,
-				resilience.NewRetryMiddleware(retryPolicy,
-					requester.HTTPHandler(customHTTP)),
-			),
-		),
+	pipe := resilience.Chain(
+		requester.HTTPHandler(customHTTP),
+		resilience.TimeoutMiddleware(5*time.Second),
+		resilience.RetryMiddleware(retryPolicy),
+		resilience.BreakerMiddleware(breaker),
+		resilience.LimiterMiddleware(l),
 	)
 
 	client := requester.New(customHTTP, pipe)
@@ -82,20 +80,19 @@ func TestClient_CircuitBreakerTrips(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	breaker := resilience.NewBreaker(
-		resilience.WithMinRequests(1),
-		resilience.WithTimeout(1*time.Second),
-		resilience.WithErrorThreshold(0.1),
+	cb := breaker.NewBreaker(
+		breaker.WithMinRequests(1),
+		breaker.WithTimeout(1*time.Second),
+		breaker.WithErrorThreshold(0.1),
 	)
 
 	customHTTP := &http.Client{
 		Timeout: 10 * time.Millisecond,
 	}
 
-	pipe := resilience.NewPipeline(
-		resilience.NewCircuitBreakerMiddleware(breaker,
-			requester.HTTPHandler(customHTTP),
-		),
+	pipe := resilience.Chain(
+		requester.HTTPHandler(customHTTP),
+		resilience.BreakerMiddleware(cb),
 	)
 
 	client := requester.New(customHTTP, pipe)
@@ -108,7 +105,7 @@ func TestClient_CircuitBreakerTrips(t *testing.T) {
 	}
 
 	_, err = client.Do(req)
-	if !errors.Is(err, resilience.ErrCircuitOpen) {
+	if !errors.Is(err, breaker.ErrCircuitOpen) {
 		t.Fatalf("Expected ErrCircuitOpen, got: %v", err)
 	}
 }

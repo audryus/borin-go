@@ -1,55 +1,45 @@
 package resilience_test
 
 import (
-	"errors"
+	"net/http"
 	"testing"
+	"time"
 
+	"github.com/audryus/borin-go/breaker"
+	"github.com/audryus/borin-go/limiter"
 	"github.com/audryus/borin-go/resilience"
+	"github.com/audryus/borin-go/retry"
 )
 
-func TestPipeline_Execute_NoMiddlewares(t *testing.T) {
-	called := false
-	final := resilience.HandlerFunc(func(r *resilience.Request) error {
-		called = true
-		return nil
-	})
-
-	pipeline := resilience.NewPipeline(final)
-
-	err := pipeline.Execute(&resilience.Request{})
-	if err != nil {
-		t.Fatalf("expected no error, got %v", err)
-	}
-
-	if !called {
-		t.Error("expected final handler to be called")
-	}
-}
-
-func TestPipeline_Execute_Order(t *testing.T) {
+func TestChain_Order(t *testing.T) {
 	var callOrder []string
 
-	// Para usar o pipeline genérico, criaremos structs "MockMiddleware"
-	final := resilience.HandlerFunc(func(r *resilience.Request) error {
+	final := func(r resilience.Request) (resilience.Response, error) {
 		callOrder = append(callOrder, "final")
-		return nil
-	})
-
-	mw2 := mwMock{
-		name: "mw2",
-		next: final,
-		log:  &callOrder,
+		return resilience.Response{}, nil
 	}
 
-	mw1 := mwMock{
-		name: "mw1",
-		next: mw2,
-		log:  &callOrder,
+	mw1 := func(next resilience.Handler) resilience.Handler {
+		return func(r resilience.Request) (resilience.Response, error) {
+			callOrder = append(callOrder, "mw1_before")
+			res, err := next(r)
+			callOrder = append(callOrder, "mw1_after")
+			return res, err
+		}
 	}
 
-	pipeline := resilience.NewPipeline(mw1)
+	mw2 := func(next resilience.Handler) resilience.Handler {
+		return func(r resilience.Request) (resilience.Response, error) {
+			callOrder = append(callOrder, "mw2_before")
+			res, err := next(r)
+			callOrder = append(callOrder, "mw2_after")
+			return res, err
+		}
+	}
 
-	err := pipeline.Execute(&resilience.Request{})
+	chained := resilience.Chain(final, mw1, mw2)
+
+	_, err := chained(resilience.Request{})
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
@@ -73,107 +63,71 @@ func TestPipeline_Execute_Order(t *testing.T) {
 	}
 }
 
-func TestPipeline_Execute_Shortcut(t *testing.T) {
-	finalCalled := false
-
-	expectedErr := errors.New("aborted by middleware")
-
-	abortMw := abortMock{err: expectedErr}
-
-	pipeline := resilience.NewPipeline(abortMw) // nem injeta o final, ele morre abortMw
-
-	err := pipeline.Execute(&resilience.Request{})
-	if !errors.Is(err, expectedErr) {
-		t.Fatalf("expected error %v, got %v", expectedErr, err)
-	}
-
-	if finalCalled {
-		t.Error("expected final handler NOT to be called")
-	}
-}
-
-// Helpers
-type mwMock struct {
-	name string
-	next resilience.Handler
-	log  *[]string
-}
-
-func (m mwMock) Execute(r *resilience.Request) error {
-	*m.log = append(*m.log, m.name+"_before")
-	err := m.next.Execute(r)
-	*m.log = append(*m.log, m.name+"_after")
-	return err
-}
-
-type abortMock struct {
-	err error
-}
-
-func (m abortMock) Execute(r *resilience.Request) error {
-	return m.err
-}
-
 // ---------------------------------------------------------
-// BENCHMARKS: Generic Pipeline vs Dynamic Interfaces/Closures
+// BENCHMARKS: Comparing Generic Structs vs Functional Chain
 // ---------------------------------------------------------
 
-// Generic (inlineable) middleware for benchmark
-type mwMockBench struct {
-	next resilience.Handler
-}
+func BenchmarkFullStack(b *testing.B) {
+	// Setup real components
+	l := limiter.New(limiter.WithInitialLimit(1000000)) // limite alto para não bater
+	cb := breaker.NewBreaker()
+	retryPolicy := retry.NewLinearBackoffPolicy(3)
+	req, _ := http.NewRequest(http.MethodGet, "http://localhost", nil)
+	r := resilience.Request{Req: req}
 
-func (m mwMockBench) Execute(r *resilience.Request) error {
-	return m.next.Execute(r)
-}
-
-// Dynamic Request handler (old style)
-type dynamicHandler func(*resilience.Request) error
-type dynamicMiddleware func(dynamicHandler) dynamicHandler
-
-func dynamicPipelineBuilder(final dynamicHandler, mws ...dynamicMiddleware) dynamicHandler {
-	h := final
-	for i := len(mws) - 1; i >= 0; i-- {
-		h = mws[i](h)
+	final := func(r resilience.Request) (resilience.Response, error) {
+		return resilience.Response{}, nil
 	}
-	return h
-}
 
-func BenchmarkPipeline(b *testing.B) {
-	req := &resilience.Request{}
+	// 1. Full Stack com Timeout (custo do context.WithTimeout é inevitável)
+	withTimeout := resilience.Chain(
+		final,
+		//deadline total da operação
+		resilience.TimeoutMiddleware(10*time.Second),
+		//cria requests paralelos se lento
+		resilience.HedgeMiddleware(100*time.Millisecond, 3),
+		//decide novas tentativas
+		resilience.RetryMiddleware(retryPolicy),
+		//imeout individual por tentativa
+		resilience.PerTryTimeoutMiddleware(),
+		//protege contra serviço quebrado
+		resilience.BreakerMiddleware(cb),
+		//protege contra overload local
+		resilience.LimiterMiddleware(l),
+	)
 
-	// ======= 1. Generic Pipeline setup =======
-	finalGen := resilience.HandlerFunc(func(r *resilience.Request) error {
-		return nil
-	})
-	mwGen2 := mwMockBench{next: finalGen}
-	mwGen1 := mwMockBench{next: mwGen2}
-	genPipe := resilience.NewPipeline(mwGen1)
-
-	// ======= 2. Dynamic Interfaces / Closure Pipeline setup =======
-	finalDyn := func(r *resilience.Request) error {
-		return nil
-	}
-	mwDyn := func(next dynamicHandler) dynamicHandler {
-		return func(r *resilience.Request) error {
-			return next(r) // calls interface closure
-		}
-	}
-	dynPipe := dynamicPipelineBuilder(finalDyn, mwDyn, mwDyn)
-
-	b.Run("Generic_Structs_0_Alloc", func(b *testing.B) {
+	b.Run("All_With_Timeout", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = genPipe.Execute(req)
+			_, _ = withTimeout(r)
 		}
 	})
 
-	b.Run("Dynamic_Closures_Heap", func(b *testing.B) {
+	// 2. Full Stack SEM Timeout (prova que Limiter+Breaker+Retry = 0 alloc)
+	withoutTimeout := resilience.Chain(
+		final,
+		resilience.RetryMiddleware(retryPolicy),
+		resilience.LimiterMiddleware(l),
+		resilience.BreakerMiddleware(cb),
+	)
+
+	b.Run("All_Without_Timeout", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			_ = dynPipe(req)
+			_, _ = withoutTimeout(r)
+		}
+	})
+
+	// 3. Baseline (sem middlewares)
+	mockChain := resilience.Chain(final)
+
+	b.Run("Baseline_No_Middlewares", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = mockChain(r)
 		}
 	})
 }

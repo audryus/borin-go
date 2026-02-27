@@ -40,15 +40,15 @@ func TestUUID(t *testing.T) {
 func TestLimitInput(t *testing.T) {
 	tests := []struct {
 		input    string
-		maxLen   int
 		expected string
+		maxLen   int
 	}{
-		{"  hello  ", 10, "hello"},
-		{"hello world", 5, "hello"},
-		{"hello\nworld", 100, "hello_world"},
-		{"", 5, ""},
-		{"   ", 5, ""},
-		{"😀😀😀", 2, "😀😀"},
+		{"  hello  ", "hello", 10},
+		{"hello world", "hello", 5},
+		{"hello\nworld", "hello_world", 100},
+		{"", "", 5},
+		{"   ", "", 5},
+		{"😀😀😀", "😀😀", 2},
 	}
 
 	for _, tt := range tests {

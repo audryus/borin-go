@@ -8,9 +8,9 @@ import (
 
 func TestRetryPolicy_DefaultShouldRetry(t *testing.T) {
 	tests := []struct {
-		name     string
-		resp     *http.Response
 		err      error
+		resp     *http.Response
+		name     string
 		expected bool
 	}{
 		{

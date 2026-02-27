@@ -6,17 +6,17 @@ import (
 	"github.com/audryus/borin-go/resilience"
 )
 
-type Client[H resilience.Handler] struct {
+type Client struct {
 	http     *http.Client
-	pipeline resilience.Pipeline[H] // Valor, e não ponteiro, inlining do struct em memória!
+	pipeline resilience.Handler
 }
 
-// New constrói o Client com a Pipeline genérica em tempo de compilação
-func New[H resilience.Handler](
+// New constrói o Client com o pipeline montado via Chain
+func New(
 	httpClient *http.Client,
-	pipeline resilience.Pipeline[H],
+	pipe resilience.Handler,
 	opts ...Option,
-) Client[H] {
+) *Client {
 
 	o := defaultOptions()
 	for _, opt := range opts {
@@ -29,27 +29,25 @@ func New[H resilience.Handler](
 		}
 	}
 
-	return Client[H]{
+	return &Client{
 		http:     httpClient,
-		pipeline: pipeline,
+		pipeline: pipe,
 	}
 }
 
-// HTTPHandler envolve o client HTTP numa função compativel estaticamente com struct type
-func HTTPHandler(c *http.Client) resilience.HandlerFunc {
-	return func(r *resilience.Request) error {
-		resp, err := c.Do(r.HTTP)
-		r.Resp = resp
-		r.Err = err
-		return err
+// HTTPHandler converte o client HTTP nativo para o tipo Handlers do pipeline
+func HTTPHandler(c *http.Client) resilience.Handler {
+	return func(r resilience.Request) (resilience.Response, error) {
+		resp, err := c.Do(r.Req)
+		return resilience.Response{Resp: resp, Err: err}, err
 	}
 }
 
-func (c Client[H]) Do(req *http.Request) (*http.Response, error) {
-	r := &resilience.Request{
-		HTTP: req,
+func (c *Client) Do(req *http.Request) (*http.Response, error) {
+	r := resilience.Request{
+		Req: req,
 	}
 
-	err := c.pipeline.Execute(r)
-	return r.Resp, err
+	resp, err := c.pipeline(r)
+	return resp.Resp, err
 }

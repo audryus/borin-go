@@ -6,17 +6,11 @@ import (
 )
 
 type Limiter struct {
-	limit    atomic.Int64
-	inflight atomic.Int64
-
-	// RTT mínimo observado (baseline)
-	rttMin atomic.Int64
-
-	// RTT suavizado
-	rttEMA atomic.Int64
-
-	opts Options
-
+	opts       Options
+	limit      atomic.Int64
+	inflight   atomic.Int64
+	rttMin     atomic.Int64
+	rttEMA     atomic.Int64
 	cycleIndex atomic.Uint32
 }
 

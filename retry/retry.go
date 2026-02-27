@@ -6,10 +6,10 @@ import (
 )
 
 type RetryPolicy struct {
-	MaxAttempts int
 	Backoff     func(int) time.Duration
 	ShouldRetry func(*http.Response, error) bool
 	Budget      *Budget
+	MaxAttempts int
 }
 
 func DefaultBackoff(attempt int) time.Duration {
@@ -21,11 +21,19 @@ func DefaultShouldRetry(resp *http.Response, err error) bool {
 		return true
 	}
 
-	if resp != nil {
-		// Retenta em erros de servidor e Rate Limit
-		if resp.StatusCode >= 500 || resp.StatusCode == 429 {
-			return true
-		}
+	if resp == nil {
+		return true
+	}
+
+	switch resp.StatusCode {
+	case http.StatusRequestTimeout, // 408
+		http.StatusTooEarly,            // 425
+		http.StatusTooManyRequests,     // 429
+		http.StatusInternalServerError, // 500
+		http.StatusBadGateway,          // 502
+		http.StatusServiceUnavailable,  // 503
+		http.StatusGatewayTimeout:      // 504
+		return true
 	}
 
 	return false

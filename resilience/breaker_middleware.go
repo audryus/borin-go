@@ -1,37 +1,26 @@
 package resilience
 
-// breakerAction resolve o closure no CircuitBreaker.
-type breakerAction[H Handler] struct {
-	next H
-	r    *Request
+import "github.com/audryus/borin-go/breaker"
+
+// breakerAction adapta o Handlers para a interface ResultAction do Circuit Breaker.
+// Retorna (Response, error) diretamente, sem ponteiros side-channel.
+// O compilador mantém tudo na Stack → 0 allocs.
+type breakerAction struct {
+	next Handler
+	req  Request
 }
 
-func (a breakerAction[H]) Execute() error {
-	return a.next.Execute(a.r)
+func (a breakerAction) Execute() (Response, error) {
+	return a.next(a.req)
 }
 
-// CircuitBreakerMiddleware compõe o circuit breaker de forma fully inlineable.
-type CircuitBreakerMiddleware[H Handler] struct {
-	cb   *CircuitBreaker
-	next H
-}
-
-func NewCircuitBreakerMiddleware[H Handler](cb *CircuitBreaker, next H) CircuitBreakerMiddleware[H] {
-	return CircuitBreakerMiddleware[H]{
-		cb:   cb,
-		next: next,
+func BreakerMiddleware(cb *breaker.CircuitBreaker) Middleware {
+	return func(next Handler) Handler {
+		return func(req Request) (Response, error) {
+			return breaker.ExecuteWithResult(cb, breakerAction{
+				next: next,
+				req:  req,
+			})
+		}
 	}
-}
-
-func (m CircuitBreakerMiddleware[H]) Execute(r *Request) error {
-	err := ExecuteAction(m.cb, breakerAction[H]{
-		next: m.next,
-		r:    r,
-	})
-
-	if err != nil {
-		r.Err = err
-	}
-
-	return err
 }

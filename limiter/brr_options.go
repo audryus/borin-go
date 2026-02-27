@@ -6,15 +6,12 @@ type Option func(*Options)
 
 // Options configura o limiter adaptativo.
 type Options struct {
-	InitialLimit int64
-	MinLimit     int64
-	MaxLimit     int64
-
-	Smoothing float64
-
+	GainCycle      []float64
+	InitialLimit   int64
+	MinLimit       int64
+	MaxLimit       int64
+	Smoothing      float64
 	UpdateInterval time.Duration
-
-	GainCycle []float64
 }
 
 func defaultOptions() Options {

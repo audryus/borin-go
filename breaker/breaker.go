@@ -1,4 +1,4 @@
-package resilience
+package breaker
 
 import (
 	"errors"
@@ -78,26 +78,17 @@ func (s State) String() string {
 
 // CircuitBreaker implementa o padrão circuit breaker.
 type CircuitBreaker struct {
-	mu sync.Mutex // protege transições de estado
-
-	errorClassifier ErrorClassifier
-
-	// estado (atomic para fast-path)
-	state atomic.Uint32
-
-	// ---- configuração ----
-	openTimeout    time.Duration
-	windowDuration time.Duration
-	minRequests    uint64
-	errorThreshold float64
-
-	// ---- métricas rolling window ----
-	requests    atomic.Uint64
-	failures    atomic.Uint64
-	windowStart atomic.Int64
-
-	// ---- controle slow-path ----
 	lastFailTime     time.Time
+	errorClassifier  ErrorClassifier
+	openTimeout      time.Duration
+	windowDuration   time.Duration
+	minRequests      uint64
+	errorThreshold   float64
+	requests         atomic.Uint64
+	failures         atomic.Uint64
+	windowStart      atomic.Int64
+	mu               sync.Mutex
+	state            atomic.Uint32
 	halfOpenInFlight bool
 }
 
@@ -170,12 +161,6 @@ func ExecuteAction[A Action](cb *CircuitBreaker, action A) (err error) {
 		cb.rotateWindow(time.Now())
 		cb.requests.Add(1)
 
-		defer func() {
-			if r := recover(); r != nil {
-				err = errors.New("panic recovered")
-			}
-		}()
-
 		err = action.Execute()
 
 		if cb.isFailure(err) {
@@ -229,12 +214,6 @@ func ExecuteAction[A Action](cb *CircuitBreaker, action A) (err error) {
 
 	cb.mu.Unlock()
 
-	defer func() {
-		if r := recover(); r != nil {
-			err = errors.New("panic recovered")
-		}
-	}()
-
 	err = action.Execute()
 
 	cb.mu.Lock()
@@ -255,6 +234,98 @@ func ExecuteAction[A Action](cb *CircuitBreaker, action A) (err error) {
 	}
 
 	return err
+}
+
+// ResultAction representa uma operação que devolve um resultado tipado.
+// Elimina a necessidade de ponteiros side-channel (que causam escape para o Heap).
+type ResultAction[R any] interface {
+	Execute() (R, error)
+}
+
+// ExecuteWithResult é idêntico ao ExecuteAction mas retorna (R, error).
+// Isso permite que o caller receba o resultado por valor, sem alocação no Heap.
+func ExecuteWithResult[R any, A ResultAction[R]](cb *CircuitBreaker, action A) (result R, err error) {
+	// ======================================
+	// FAST PATH — CLOSED
+	// ======================================
+
+	if State(cb.state.Load()) == StateClosed {
+		cb.rotateWindow(time.Now())
+		cb.requests.Add(1)
+
+		result, err = action.Execute()
+
+		if cb.isFailure(err) {
+			cb.failures.Add(1)
+		}
+
+		req := cb.requests.Load()
+		fail := cb.failures.Load()
+
+		if req >= cb.minRequests {
+			if float64(fail)/float64(req) >= cb.errorThreshold {
+
+				cb.mu.Lock()
+				if State(cb.state.Load()) == StateClosed {
+					cb.state.Store(uint32(StateOpen))
+					cb.lastFailTime = time.Now()
+				}
+				cb.mu.Unlock()
+			}
+		}
+
+		return result, err
+	}
+
+	// ======================================
+	// SLOW PATH
+	// ======================================
+
+	cb.mu.Lock()
+
+	state := State(cb.state.Load())
+	now := time.Now()
+
+	if state == StateOpen {
+		if now.Sub(cb.lastFailTime) >= cb.openTimeout {
+			cb.state.Store(uint32(StateHalfOpen))
+			state = StateHalfOpen
+		} else {
+			cb.mu.Unlock()
+			return result, ErrCircuitOpen
+		}
+	}
+
+	if state == StateHalfOpen {
+		if cb.halfOpenInFlight {
+			cb.mu.Unlock()
+			return result, ErrCircuitOpen
+		}
+		cb.halfOpenInFlight = true
+	}
+
+	cb.mu.Unlock()
+
+	result, err = action.Execute()
+
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	if State(cb.state.Load()) == StateHalfOpen {
+		cb.halfOpenInFlight = false
+
+		if cb.isFailure(err) {
+			cb.state.Store(uint32(StateOpen))
+			cb.lastFailTime = time.Now()
+		} else {
+			cb.state.Store(uint32(StateClosed))
+			cb.requests.Store(0)
+			cb.failures.Store(0)
+			cb.windowStart.Store(time.Now().UnixNano())
+		}
+	}
+
+	return result, err
 }
 
 // State retorna o estado atual do circuit.
