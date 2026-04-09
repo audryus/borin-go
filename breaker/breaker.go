@@ -328,6 +328,86 @@ func ExecuteWithResult[R any, A ResultAction[R]](cb *CircuitBreaker, action A) (
 	return result, err
 }
 
+// Allow verifica se o request pode prosseguir.
+// Implementa a lógica de transição entre CLOSED, OPEN e HALF-OPEN.
+func (cb *CircuitBreaker) Allow() bool {
+	state := State(cb.state.Load())
+
+	if state == StateClosed {
+		cb.rotateWindow(time.Now())
+		cb.requests.Add(1)
+		return true
+	}
+
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	state = State(cb.state.Load())
+	now := time.Now()
+
+	if state == StateOpen {
+		if now.Sub(cb.lastFailTime) >= cb.openTimeout {
+			cb.state.Store(uint32(StateHalfOpen))
+			state = StateHalfOpen
+		} else {
+			return false
+		}
+	}
+
+	if state == StateHalfOpen {
+		if cb.halfOpenInFlight {
+			return false
+		}
+		cb.halfOpenInFlight = true
+		return true
+	}
+
+	return state == StateClosed
+}
+
+// RecordResult registra o sucesso ou falha de uma operação e atualiza o estado do circuit.
+func (cb *CircuitBreaker) RecordResult(err error) {
+	isFail := cb.isFailure(err)
+
+	if State(cb.state.Load()) == StateClosed {
+		if isFail {
+			cb.failures.Add(1)
+		}
+
+		req := cb.requests.Load()
+		fail := cb.failures.Load()
+
+		if req >= cb.minRequests {
+			if float64(fail)/float64(req) >= cb.errorThreshold {
+				cb.mu.Lock()
+				if State(cb.state.Load()) == StateClosed {
+					cb.state.Store(uint32(StateOpen))
+					cb.lastFailTime = time.Now()
+				}
+				cb.mu.Unlock()
+			}
+		}
+		return
+	}
+
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+
+	if State(cb.state.Load()) == StateHalfOpen {
+		cb.halfOpenInFlight = false
+
+		if isFail {
+			cb.state.Store(uint32(StateOpen))
+			cb.lastFailTime = time.Now()
+		} else {
+			cb.state.Store(uint32(StateClosed))
+			cb.requests.Store(0)
+			cb.failures.Store(0)
+			cb.windowStart.Store(time.Now().UnixNano())
+		}
+	}
+}
+
 // State retorna o estado atual do circuit.
 func (cb *CircuitBreaker) State() State {
 	return State(cb.state.Load())

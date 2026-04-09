@@ -1,17 +1,11 @@
 package resilience
 
 import (
-	"runtime"
 	"sync/atomic"
 	"time"
 )
 
-// HedgeMiddleware dispara tentativas paralelas se a resposta demorar.
-// Utiliza coordenação atômica e spin-wait (runtime.Gosched) para latência p99 ultra-baixa.
-// 5 allocs/op
 func HedgeMiddleware(delay time.Duration, maxAttempts int) Middleware {
-	hedgeNs := delay.Nanoseconds()
-
 	return func(next Handler) Handler {
 		return func(req Request) (Response, error) {
 			if maxAttempts <= 1 || delay <= 0 {
@@ -23,46 +17,52 @@ func HedgeMiddleware(delay time.Duration, maxAttempts int) Middleware {
 			var resp Response
 			var err error
 
-			// Função de execução que tenta "ganhar" o gate atômico
-			run := func(attempt int) {
-				innerReq := req
-				innerReq.Attempt = attempt
+			target := nowNano() + delay.Nanoseconds()
 
-				rResp, rErr := next(innerReq)
+			// Dispara a tentativa inicial imediatamente
+			go hedgeRun(0, next, req, &state, &resp, &err)
 
-				// CAS garante que apenas o primeiro vencedor publica o resultado
-				if atomic.CompareAndSwapUint32(&state, 0, 1) {
-					resp = rResp
-					err = rErr
-					atomic.StoreUint32(&state, 2) // Marca como pronto/estável
-				}
-			}
-
-			// Inicia tentativa primária em paralelo
-			go run(0)
-
-			// Orquestração de Hedges
 			for i := 1; i < maxAttempts; i++ {
-				target := nowNano() + hedgeNs
-
-				// Spin-wait coordenado: evita o overhead do context e timers do runtime
 				for nowNano() < target {
+					// Se alguém já terminou, sair do loop de espera
 					if atomic.LoadUint32(&state) == 2 {
 						return resp, err
 					}
-					runtime.Gosched() // Cede CPU para a goroutine que está processando o request
+					time.Sleep(time.Millisecond) // Espera cooperativa curta
 				}
 
-				// Se o delay passou e ninguém ganhou ainda, dispara novo hedge
-				go run(i)
+				// Se o vencedor já saiu, retorna
+				if atomic.LoadUint32(&state) == 2 {
+					return resp, err
+				}
+
+				// Dispara nova tentativa
+				go hedgeRun(i, next, req, &state, &resp, &err)
+
+				// Novo target para a próxima tentativa
+				target = nowNano() + delay.Nanoseconds()
 			}
 
-			// Aguarda o vencedor final (quem chegar primeiro no gate)
-			for atomic.LoadUint32(&state) != 2 {
-				runtime.Gosched()
+			// Aguarda o primeiro resultado se todas as tentativas foram disparadas
+			for {
+				if atomic.LoadUint32(&state) == 2 {
+					return resp, err
+				}
+				time.Sleep(time.Millisecond)
 			}
-
-			return resp, err
 		}
+	}
+}
+
+// hedgeRun é uma função dedicada para evitar captura de closures no hot path.
+func hedgeRun(attempt int, next Handler, req Request, state *uint32, resp *Response, err *error) {
+	req.Attempt = attempt
+	rResp, rErr := next(req)
+
+	// CAS garante que apenas o primeiro vencedor publica o resultado
+	if atomic.CompareAndSwapUint32(state, 0, 1) {
+		*resp = rResp
+		*err = rErr
+		atomic.StoreUint32(state, 2)
 	}
 }

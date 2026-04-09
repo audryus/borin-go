@@ -73,7 +73,6 @@ func BenchmarkFullStack(b *testing.B) {
 	cb := breaker.NewBreaker()
 	retryPolicy := retry.NewLinearBackoffPolicy(3)
 	req, _ := http.NewRequest(http.MethodGet, "http://localhost", nil)
-	r := resilience.Request{Req: req}
 
 	final := func(r resilience.Request) (resilience.Response, error) {
 		return resilience.Response{}, nil
@@ -97,6 +96,7 @@ func BenchmarkFullStack(b *testing.B) {
 	)
 
 	b.Run("All_With_Timeout", func(b *testing.B) {
+		r := resilience.Request{Req: req}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
@@ -113,6 +113,7 @@ func BenchmarkFullStack(b *testing.B) {
 	)
 
 	b.Run("All_Without_Timeout", func(b *testing.B) {
+		r := resilience.Request{Req: req}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
@@ -123,7 +124,8 @@ func BenchmarkFullStack(b *testing.B) {
 	// 3. Baseline (sem middlewares)
 	mockChain := resilience.Chain(final)
 
-	b.Run("Baseline_No_Middlewares", func(b *testing.B) {
+	b.Run("All_Without_Middleware", func(b *testing.B) {
+		r := resilience.Request{Req: req}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
